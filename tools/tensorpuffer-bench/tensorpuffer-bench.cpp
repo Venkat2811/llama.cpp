@@ -24,11 +24,17 @@
 
 #include "tensorpuffer.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+static inline double elapsed_us(std::chrono::steady_clock::time_point t0) {
+    auto now = std::chrono::steady_clock::now();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count() / 1000.0;
+}
 
 static void print_usage(int /*argc*/, char ** argv) {
     LOG("\nexample usage:\n");
@@ -108,13 +114,14 @@ int main(int argc, char ** argv) {
         token_ids_u32[i] = static_cast<uint32_t>(tokens[i]);
     }
 
-    // ---- 4. Prefill into seq 1 ----
+    // ---- 4. Prefill into seq 1 (COLD path — full GPU/CPU compute) ----
     const llama_seq_id seq_a = 1;
     llama_batch batch = llama_batch_init(static_cast<int32_t>(tokens.size()), 0, 4);
     for (size_t i = 0; i < tokens.size(); ++i) {
         common_batch_add(batch, tokens[i], static_cast<llama_pos>(i),
                          { seq_a }, /*logits*/ i + 1 == tokens.size());
     }
+    auto t_prefill_start = std::chrono::steady_clock::now();
     if (llama_decode(ctx, batch) != 0) {
         fprintf(stderr, "error: prefill decode failed\n");
         llama_batch_free(batch);
@@ -123,7 +130,8 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         return 1;
     }
-    fprintf(stderr, "prefill on seq %d: ok\n", (int)seq_a);
+    double prefill_us = elapsed_us(t_prefill_start);
+    fprintf(stderr, "prefill on seq %d: %.0f us (cold)\n", (int)seq_a, prefill_us);
 
     // ---- 5. Export state from seq 1 ----
     size_t state_size = llama_state_seq_get_size(ctx, seq_a);
@@ -149,6 +157,7 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "exported %zu bytes from seq %d\n", state.size(), (int)seq_a);
 
     // ---- 6. Stash via tpuf ----
+    auto t_stash_start = std::chrono::steady_clock::now();
     int64_t stashed = tpuf_stash_prefix(
         tp,
         params.model.path.c_str(),
@@ -156,6 +165,7 @@ int main(int argc, char ** argv) {
         token_ids_u32.size(),
         state.data(),
         state.size());
+    double stash_us = elapsed_us(t_stash_start);
     if (stashed < 0) {
         fprintf(stderr, "tpuf_stash_prefix failed: %s\n", copy_last_tpuf_error().c_str());
         llama_batch_free(batch);
@@ -164,10 +174,12 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         return 1;
     }
-    fprintf(stderr, "tpuf: stashed %lld bytes\n", static_cast<long long>(stashed));
+    fprintf(stderr, "tpuf: stashed %lld bytes in %.0f us (foyer + S3 write-through)\n",
+            static_cast<long long>(stashed), stash_us);
 
-    // ---- 7. Load via tpuf, verify byte fidelity ----
+    // ---- 7. Load via tpuf, verify byte fidelity (WARM path) ----
     std::vector<uint8_t> loaded(state.size() + 4096);  // headroom
+    auto t_load_start = std::chrono::steady_clock::now();
     int64_t got = tpuf_try_load_prefix(
         tp,
         params.model.path.c_str(),
@@ -175,6 +187,7 @@ int main(int argc, char ** argv) {
         token_ids_u32.size(),
         loaded.data(),
         loaded.size());
+    double load_us = elapsed_us(t_load_start);
     if (got < -1) {
         // Buffer too small; -got is the required size. Resize and retry.
         loaded.resize(static_cast<size_t>(-got));
@@ -206,11 +219,14 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         return 1;
     }
-    fprintf(stderr, "tpuf: round-tripped %zu bytes with byte fidelity\n", loaded.size());
+    fprintf(stderr, "tpuf: round-tripped %zu bytes with byte fidelity in %.0f us (foyer hit)\n",
+            loaded.size(), load_us);
 
-    // ---- 8. Import into seq 2 ----
+    // ---- 8. Import into seq 2 (WARM path completes here) ----
     const llama_seq_id seq_b = 2;
+    auto t_import_start = std::chrono::steady_clock::now();
     size_t accepted = llama_state_seq_set_data(ctx, loaded.data(), loaded.size(), seq_b);
+    double import_us = elapsed_us(t_import_start);
     if (accepted == 0) {
         fprintf(stderr, "error: state_seq_set_data accepted 0 bytes\n");
         llama_batch_free(batch);
@@ -219,7 +235,15 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         return 1;
     }
-    fprintf(stderr, "imported %zu bytes into seq %d\n", accepted, (int)seq_b);
+    fprintf(stderr, "imported %zu bytes into seq %d in %.0f us\n",
+            accepted, (int)seq_b, import_us);
+
+    // The user-visible win: prefill_us (cold) vs (load_us + import_us) (warm).
+    double warm_us = load_us + import_us;
+    double speedup = warm_us > 0.0 ? prefill_us / warm_us : 0.0;
+    fprintf(stderr,
+            "\n==> COLD prefill: %.0f us  vs  WARM (load+import): %.0f us  =>  %.1fx speedup\n",
+            prefill_us, warm_us, speedup);
 
     // ---- 9. Decode one continuation token from seq 2 ----
     // We just want to confirm decode succeeds with the imported state.
@@ -246,6 +270,12 @@ int main(int argc, char ** argv) {
             "\"state_bytes\":%zu,"
             "\"stashed_bytes\":%lld,"
             "\"loaded_bytes\":%zu,"
+            "\"prefill_us\":%.0f,"
+            "\"stash_us\":%.0f,"
+            "\"load_us\":%.0f,"
+            "\"import_us\":%.0f,"
+            "\"warm_total_us\":%.0f,"
+            "\"speedup_cold_over_warm\":%.2f,"
             "\"continuation_decode_ok\":%s}\n",
             (tpuf_abi_version() >> 16) & 0xFFFF,
             tpuf_abi_version() & 0xFFFF,
@@ -253,6 +283,12 @@ int main(int argc, char ** argv) {
             state.size(),
             static_cast<long long>(stashed),
             loaded.size(),
+            prefill_us,
+            stash_us,
+            load_us,
+            import_us,
+            warm_us,
+            speedup,
             rc == 0 ? "true" : "false");
 
     // ---- 10. Cleanup ----
