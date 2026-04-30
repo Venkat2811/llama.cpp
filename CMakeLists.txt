@@ -112,6 +112,16 @@ option(LLAMA_BUILD_WEBUI    "llama: build the embedded Web UI for server"  ON)
 option(LLAMA_TOOLS_INSTALL  "llama: install tools"        ${LLAMA_TOOLS_INSTALL_DEFAULT})
 option(LLAMA_TESTS_INSTALL  "llama: install tests"        ON)
 
+# Tensorpuffer KVBM integration. When ON, also build
+# `tools/tensorpuffer-bench`, which links against `libtensorpuffer`
+# (cdylib produced by the `tp-cabi` crate in the tensorpuffer repo).
+# See `TENSORPUFFER.md` and `tools/tensorpuffer-bench/README.md`.
+option(LLAMA_TENSORPUFFER   "llama: enable Tensorpuffer KVBM tools"        OFF)
+set(LLAMA_TENSORPUFFER_INCLUDE_DIR ""
+    CACHE PATH "Path containing tensorpuffer.h (required when LLAMA_TENSORPUFFER=ON)")
+set(LLAMA_TENSORPUFFER_LIB ""
+    CACHE FILEPATH "Absolute path to libtensorpuffer.{dylib,so} (required when LLAMA_TENSORPUFFER=ON)")
+
 # 3rd party libs
 option(LLAMA_OPENSSL    "llama: use openssl to support HTTPS" ON)
 option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured output in common utils" OFF)
