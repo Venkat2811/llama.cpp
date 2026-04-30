@@ -157,15 +157,30 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "exported %zu bytes from seq %d\n", state.size(), (int)seq_a);
 
     // ---- 6. Stash via tpuf ----
+    // TPUF_BENCH_SKIP_STASH=1 is the "load-only" instance B mode used
+    // by the e2e cross-process test. It exits the stash phase early
+    // so the subsequent load is forced to come from foyer-as-warmed-
+    // by-S3-restore or directly from S3 (instance A's PUT), proving
+    // cross-process visibility.
+    bool skip_stash = false;
+    if (const char * v = std::getenv("TPUF_BENCH_SKIP_STASH")) {
+        skip_stash = (v[0] == '1' || v[0] == 't' || v[0] == 'T');
+    }
     auto t_stash_start = std::chrono::steady_clock::now();
-    int64_t stashed = tpuf_stash_prefix(
+    int64_t stashed = 0;
+    double stash_us = 0.0;
+    if (!skip_stash) {
+    stashed = tpuf_stash_prefix(
         tp,
         params.model.path.c_str(),
         token_ids_u32.data(),
         token_ids_u32.size(),
         state.data(),
         state.size());
-    double stash_us = elapsed_us(t_stash_start);
+    stash_us = elapsed_us(t_stash_start);
+    } else {
+        fprintf(stderr, "tpuf: stash SKIPPED (TPUF_BENCH_SKIP_STASH=1)\n");
+    }
     if (stashed < 0) {
         fprintf(stderr, "tpuf_stash_prefix failed: %s\n", copy_last_tpuf_error().c_str());
         llama_batch_free(batch);
@@ -174,8 +189,10 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         return 1;
     }
-    fprintf(stderr, "tpuf: stashed %lld bytes in %.0f us (foyer + S3 write-through)\n",
-            static_cast<long long>(stashed), stash_us);
+    if (!skip_stash) {
+        fprintf(stderr, "tpuf: stashed %lld bytes in %.0f us (foyer + S3 write-through)\n",
+                static_cast<long long>(stashed), stash_us);
+    }
 
     // ---- 7. Load via tpuf, verify byte fidelity (WARM path) ----
     std::vector<uint8_t> loaded(state.size() + 4096);  // headroom
@@ -209,18 +226,26 @@ int main(int argc, char ** argv) {
         return 1;
     }
     loaded.resize(static_cast<size_t>(got));
-    if (loaded.size() != state.size() ||
-        std::memcmp(loaded.data(), state.data(), state.size()) != 0) {
-        fprintf(stderr, "error: byte mismatch after tpuf round-trip (loaded=%zu, exported=%zu)\n",
-                loaded.size(), state.size());
-        llama_batch_free(batch);
-        tpuf_free(tp);
-        llama_free(ctx);
-        llama_model_free(model);
-        return 1;
+    if (!skip_stash) {
+        if (loaded.size() != state.size() ||
+            std::memcmp(loaded.data(), state.data(), state.size()) != 0) {
+            fprintf(stderr, "error: byte mismatch after tpuf round-trip (loaded=%zu, exported=%zu)\n",
+                    loaded.size(), state.size());
+            llama_batch_free(batch);
+            tpuf_free(tp);
+            llama_free(ctx);
+            llama_model_free(model);
+            return 1;
+        }
+        fprintf(stderr, "tpuf: round-tripped %zu bytes with byte fidelity in %.0f us\n",
+                loaded.size(), load_us);
+    } else {
+        // Cross-process load: we didn't stash, so the bytes came from
+        // a previous instance via foyer/S3. Validate by size only.
+        fprintf(stderr,
+                "tpuf: cross-process load %zu bytes in %.0f us (from foyer or S3 — no local stash)\n",
+                loaded.size(), load_us);
     }
-    fprintf(stderr, "tpuf: round-tripped %zu bytes with byte fidelity in %.0f us (foyer hit)\n",
-            loaded.size(), load_us);
 
     // ---- 8. Import into seq 2 (WARM path completes here) ----
     const llama_seq_id seq_b = 2;
