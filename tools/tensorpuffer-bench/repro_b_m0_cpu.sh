@@ -115,17 +115,18 @@ for i in range(n):
     (out / f"p{i + 1}.txt").write_text(prompt, encoding="utf-8")
 PY
 
-start_m1_daemon() {
-  local remote_prefix="$1"
-  local phase="$2"
-  local i="$3"
-  local daemon_log="${OUT_DIR}/daemon-${phase}-${i}.log"
+start_m1_pair_daemon() {
+  local i="$1"
+  local cold_prefix="${TPUF_REMOTE_BASE}-cold-${i}"
+  local warm_prefix="${TPUF_REMOTE_BASE}-warm-${i}"
+  local daemon_log="${OUT_DIR}/daemon-pair-${i}.log"
 
-  echo "[m1] starting daemon for ${remote_prefix}" >&2
+  echo "[m1] starting pair daemon for p${i}: ${cold_prefix} + ${warm_prefix}" >&2
   env \
-    TPUF_FOYER_SSD_DIR="${OUT_DIR}/daemon-foyer-${phase}-${i}" \
+    TPUF_FOYER_SSD_DIR="${OUT_DIR}/daemon-foyer-pair-${i}" \
     "${TPUF_DAEMON_BIN}" \
-      --prefix "${remote_prefix}" \
+      --prefix "${cold_prefix}" \
+      --prefix "${warm_prefix}" \
       >"${daemon_log}" 2>&1 &
   DAEMON_PID="$!"
   sleep 0.5
@@ -150,7 +151,6 @@ run_one() {
   )
   if [[ "${TPUF_MODE}" == "M1" ]]; then
     local remote_prefix="${TPUF_REMOTE_BASE}-${phase}-${i}"
-    start_m1_daemon "${remote_prefix}" "${phase}" "${i}"
     run_env+=(TPUF_KVBM_REMOTE_PREFIX="${remote_prefix}")
   fi
   local rc=0
@@ -164,19 +164,25 @@ run_one() {
       -t "${THREADS}" \
       -ngl "${N_GPU_LAYERS}" \
       >"${stdout_file}" 2>"${stderr_file}" || rc=$?
-  if [[ "${TPUF_MODE}" == "M1" ]]; then
-    cleanup
-  fi
   return "${rc}"
 }
 
-for i in $(seq 1 "${N}"); do
-  run_one cold "${i}" 0
-done
+if [[ "${TPUF_MODE}" == "M1" ]]; then
+  for i in $(seq 1 "${N}"); do
+    start_m1_pair_daemon "${i}"
+    run_one cold "${i}" 0
+    run_one warm "${i}" 1
+    cleanup
+  done
+else
+  for i in $(seq 1 "${N}"); do
+    run_one cold "${i}" 0
+  done
 
-for i in $(seq 1 "${N}"); do
-  run_one warm "${i}" 1
-done
+  for i in $(seq 1 "${N}"); do
+    run_one warm "${i}" 1
+  done
+fi
 
 python3 - "${OUT_DIR}" "${N}" "${TPUF_MODE}" "${DEVICE_LABEL}" <<'PY'
 import json
