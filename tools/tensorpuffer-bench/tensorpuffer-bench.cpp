@@ -26,6 +26,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <string>
@@ -46,6 +47,14 @@ static void print_usage(int /*argc*/, char ** argv) {
 static std::string copy_last_tpuf_error() {
     const char * p = tpuf_last_error();
     return p ? std::string(p) : std::string("(no error message)");
+}
+
+static bool env_flag_default_true(const char * name) {
+    const char * v = std::getenv(name);
+    if (!v || !v[0]) {
+        return true;
+    }
+    return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
 int main(int argc, char ** argv) {
@@ -195,65 +204,116 @@ int main(int argc, char ** argv) {
     }
 
     // ---- 7. Load via tpuf, verify byte fidelity (WARM path) ----
-    std::vector<uint8_t> loaded(state.size() + 4096);  // headroom
+    const bool borrowed_load = env_flag_default_true("TPUF_BENCH_BORROWED_LOAD");
+    std::vector<uint8_t> loaded;
+    const uint8_t * loaded_ptr = nullptr;
+    size_t loaded_len = 0;
+    tpuf_borrow_t * borrow = nullptr;
+    double load_us = 0.0;
     auto t_load_start = std::chrono::steady_clock::now();
-    int64_t got = tpuf_try_load_prefix(
-        tp,
-        params.model.path.c_str(),
-        token_ids_u32.data(),
-        token_ids_u32.size(),
-        loaded.data(),
-        loaded.size());
-    double load_us = elapsed_us(t_load_start);
-    if (got < -1) {
-        // Buffer too small; -got is the required size. Resize and retry.
-        loaded.resize(static_cast<size_t>(-got));
-        got = tpuf_try_load_prefix(
+    if (borrowed_load) {
+        int32_t got = tpuf_try_load_prefix_borrowed(
             tp,
             params.model.path.c_str(),
             token_ids_u32.data(),
             token_ids_u32.size(),
-            loaded.data(),
-            loaded.size());
-    }
-    if (got <= 0) {
-        fprintf(stderr, "tpuf_try_load_prefix failed: got=%lld err=%s\n",
-                static_cast<long long>(got), copy_last_tpuf_error().c_str());
-        llama_batch_free(batch);
-        tpuf_free(tp);
-        llama_free(ctx);
-        llama_model_free(model);
-        return 1;
-    }
-    loaded.resize(static_cast<size_t>(got));
-    if (!skip_stash) {
-        if (loaded.size() != state.size() ||
-            std::memcmp(loaded.data(), state.data(), state.size()) != 0) {
-            fprintf(stderr, "error: byte mismatch after tpuf round-trip (loaded=%zu, exported=%zu)\n",
-                    loaded.size(), state.size());
+            &loaded_ptr,
+            &loaded_len,
+            &borrow);
+        load_us = elapsed_us(t_load_start);
+        if (got <= 0 || !loaded_ptr || loaded_len == 0 || !borrow) {
+            fprintf(stderr, "tpuf_try_load_prefix_borrowed failed: got=%d err=%s\n",
+                    got, copy_last_tpuf_error().c_str());
             llama_batch_free(batch);
             tpuf_free(tp);
             llama_free(ctx);
             llama_model_free(model);
             return 1;
         }
-        fprintf(stderr, "tpuf: round-tripped %zu bytes with byte fidelity in %.0f us\n",
-                loaded.size(), load_us);
+        if (!skip_stash) {
+            if (loaded_len != state.size() ||
+                std::memcmp(loaded_ptr, state.data(), state.size()) != 0) {
+                fprintf(stderr, "error: byte mismatch after borrowed tpuf round-trip (loaded=%zu, exported=%zu)\n",
+                        loaded_len, state.size());
+                tpuf_release_borrow(borrow);
+                llama_batch_free(batch);
+                tpuf_free(tp);
+                llama_free(ctx);
+                llama_model_free(model);
+                return 1;
+            }
+            fprintf(stderr, "tpuf: borrowed round-tripped %zu bytes with byte fidelity in %.0f us\n",
+                    loaded_len, load_us);
+        } else {
+            fprintf(stderr,
+                    "tpuf: borrowed cross-process load %zu bytes in %.0f us (from foyer or S3 — no local stash)\n",
+                    loaded_len, load_us);
+        }
     } else {
-        // Cross-process load: we didn't stash, so the bytes came from
-        // a previous instance via foyer/S3. Validate by size only.
-        fprintf(stderr,
-                "tpuf: cross-process load %zu bytes in %.0f us (from foyer or S3 — no local stash)\n",
-                loaded.size(), load_us);
+        loaded.resize(state.size() + 4096);  // headroom
+        int64_t got = tpuf_try_load_prefix(
+            tp,
+            params.model.path.c_str(),
+            token_ids_u32.data(),
+            token_ids_u32.size(),
+            loaded.data(),
+            loaded.size());
+        load_us = elapsed_us(t_load_start);
+        if (got < -1) {
+            // Buffer too small; -got is the required size. Resize and retry.
+            loaded.resize(static_cast<size_t>(-got));
+            got = tpuf_try_load_prefix(
+                tp,
+                params.model.path.c_str(),
+                token_ids_u32.data(),
+                token_ids_u32.size(),
+                loaded.data(),
+                loaded.size());
+        }
+        if (got <= 0) {
+            fprintf(stderr, "tpuf_try_load_prefix failed: got=%lld err=%s\n",
+                    static_cast<long long>(got), copy_last_tpuf_error().c_str());
+            llama_batch_free(batch);
+            tpuf_free(tp);
+            llama_free(ctx);
+            llama_model_free(model);
+            return 1;
+        }
+        loaded.resize(static_cast<size_t>(got));
+        loaded_ptr = loaded.data();
+        loaded_len = loaded.size();
+        if (!skip_stash) {
+            if (loaded_len != state.size() ||
+                std::memcmp(loaded_ptr, state.data(), state.size()) != 0) {
+                fprintf(stderr, "error: byte mismatch after tpuf round-trip (loaded=%zu, exported=%zu)\n",
+                        loaded_len, state.size());
+                llama_batch_free(batch);
+                tpuf_free(tp);
+                llama_free(ctx);
+                llama_model_free(model);
+                return 1;
+            }
+            fprintf(stderr, "tpuf: round-tripped %zu bytes with byte fidelity in %.0f us\n",
+                    loaded_len, load_us);
+        } else {
+            // Cross-process load: we didn't stash, so the bytes came from
+            // a previous instance via foyer/S3. Validate by size only.
+            fprintf(stderr,
+                    "tpuf: cross-process load %zu bytes in %.0f us (from foyer or S3 — no local stash)\n",
+                    loaded_len, load_us);
+        }
     }
 
     // ---- 8. Import into seq 2 (WARM path completes here) ----
     const llama_seq_id seq_b = 2;
     auto t_import_start = std::chrono::steady_clock::now();
-    size_t accepted = llama_state_seq_set_data(ctx, loaded.data(), loaded.size(), seq_b);
+    size_t accepted = llama_state_seq_set_data(ctx, loaded_ptr, loaded_len, seq_b);
     double import_us = elapsed_us(t_import_start);
     if (accepted == 0) {
         fprintf(stderr, "error: state_seq_set_data accepted 0 bytes\n");
+        if (borrow) {
+            tpuf_release_borrow(borrow);
+        }
         llama_batch_free(batch);
         tpuf_free(tp);
         llama_free(ctx);
@@ -262,6 +322,10 @@ int main(int argc, char ** argv) {
     }
     fprintf(stderr, "imported %zu bytes into seq %d in %.0f us\n",
             accepted, (int)seq_b, import_us);
+    if (borrow) {
+        tpuf_release_borrow(borrow);
+        borrow = nullptr;
+    }
 
     // The user-visible win: prefill_us (cold) vs (load_us + import_us) (warm).
     double warm_us = load_us + import_us;
@@ -295,6 +359,7 @@ int main(int argc, char ** argv) {
             "\"state_bytes\":%zu,"
             "\"stashed_bytes\":%lld,"
             "\"loaded_bytes\":%zu,"
+            "\"borrowed_load\":%s,"
             "\"prefill_us\":%.0f,"
             "\"stash_us\":%.0f,"
             "\"load_us\":%.0f,"
@@ -307,7 +372,8 @@ int main(int argc, char ** argv) {
             tokens.size(),
             state.size(),
             static_cast<long long>(stashed),
-            loaded.size(),
+            loaded_len,
+            borrowed_load ? "true" : "false",
             prefill_us,
             stash_us,
             load_us,
