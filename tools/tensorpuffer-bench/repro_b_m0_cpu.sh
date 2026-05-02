@@ -1,22 +1,37 @@
 #!/usr/bin/env bash
-# Reproduce the TensorPuffer Direction-B / M0 llama.cpp toy row.
+# Reproduce the TensorPuffer Direction-B / M0 or M1 llama.cpp toy row.
 #
-# This script uses -ngl 0 to keep llama.cpp compute and KV state on CPU.
+# Set N_GPU_LAYERS=0 for CPU and N_GPU_LAYERS=999/all for GPU.
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-RUN_ID="${RUN_ID:-rtx-llamacpp-b-m0-cpu-$(date -u +%Y%m%dT%H%M%SZ)}"
-OUT_DIR="${OUT_DIR:-/tmp/${RUN_ID}}"
+TPUF_MODE="${TPUF_MODE:-M0}"
+TPUF_MODE="${TPUF_MODE^^}"
+if [[ "${TPUF_MODE}" != "M0" && "${TPUF_MODE}" != "M1" ]]; then
+  echo "error: TPUF_MODE must be M0 or M1, got ${TPUF_MODE}" >&2
+  exit 1
+fi
 N="${N:-8}"
 CTX="${CTX:-4096}"
 THREADS="${THREADS:-8}"
 MAX_TOKENS="${MAX_TOKENS:-24}"
 N_GPU_LAYERS="${N_GPU_LAYERS:-0}"
+if [[ -z "${DEVICE_LABEL:-}" ]]; then
+  if [[ "${N_GPU_LAYERS}" == "0" ]]; then
+    DEVICE_LABEL="CPU"
+  else
+    DEVICE_LABEL="GPU"
+  fi
+fi
+RUN_ID="${RUN_ID:-rtx-llamacpp-b-${TPUF_MODE,,}-${DEVICE_LABEL,,}-$(date -u +%Y%m%dT%H%M%SZ)}"
+OUT_DIR="${OUT_DIR:-/tmp/${RUN_ID}}"
 
 LLAMA_BIN="${LLAMA_BIN:-${ROOT}/build-rtx-tpuf/bin/llama-tensorpuffer-bench}"
 MODEL="${MODEL:-${HOME}/.cache/huggingface/hub/models--bartowski--Llama-3.2-3B-Instruct-GGUF/snapshots/5ab33fa94d1d04e903623ae72c95d1696f09f9e8/Llama-3.2-3B-Instruct-Q4_K_M.gguf}"
 TENSORPUFFER_LIB_DIR="${TENSORPUFFER_LIB_DIR:-${ROOT}/../../../../tensorpuffer/target/release}"
+TENSORPUFFER_ROOT="${TENSORPUFFER_ROOT:-${ROOT}/../../../../tensorpuffer}"
+TPUF_DAEMON_BIN="${TPUF_DAEMON_BIN:-${TENSORPUFFER_ROOT}/target/release/tp-puffer-shm-daemon}"
 
 export LD_LIBRARY_PATH="${TENSORPUFFER_LIB_DIR}:${ROOT}/build-rtx-tpuf/bin:${LD_LIBRARY_PATH:-}"
 export TPUF_S3_ENDPOINT="${TPUF_S3_ENDPOINT:-http://127.0.0.1:9100}"
@@ -31,6 +46,15 @@ export TPUF_FOYER_RAM_BYTES="${TPUF_FOYER_RAM_BYTES:-536870912}"
 export TPUF_FOYER_SSD_BYTES="${TPUF_FOYER_SSD_BYTES:-2147483648}"
 export TPUF_FOYER_BLOCK_SIZE_BYTES="${TPUF_FOYER_BLOCK_SIZE_BYTES:-1048576}"
 export TPUF_COMPRESS="${TPUF_COMPRESS:-zstd}"
+
+DAEMON_PID=""
+cleanup() {
+  if [[ -n "${DAEMON_PID}" ]]; then
+    kill "${DAEMON_PID}" >/dev/null 2>&1 || true
+    wait "${DAEMON_PID}" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
 
 if [[ ! -x "${LLAMA_BIN}" ]]; then
   echo "error: llama-tensorpuffer-bench not found or not executable: ${LLAMA_BIN}" >&2
@@ -50,6 +74,35 @@ if command -v curl >/dev/null 2>&1; then
 fi
 
 mkdir -p "${OUT_DIR}/prompts" "${OUT_DIR}/cold" "${OUT_DIR}/warm"
+
+if [[ "${TPUF_MODE}" == "M1" ]]; then
+  if [[ ! -x "${TPUF_DAEMON_BIN}" ]]; then
+    echo "error: tp-puffer-shm-daemon not found or not executable: ${TPUF_DAEMON_BIN}" >&2
+    echo "build with: cargo build -p tp-puffer-shm --release --bin tp-puffer-shm-daemon" >&2
+    exit 1
+  fi
+  TPUF_REMOTE_BASE="${TPUF_KVBM_REMOTE_PREFIX:-${RUN_ID}-llamacpp}"
+  daemon_args=()
+  for phase in cold warm; do
+    for i in $(seq 1 "${N}"); do
+      daemon_args+=(--prefix "${TPUF_REMOTE_BASE}-${phase}-${i}")
+    done
+  done
+  echo "[m1] starting daemon for ${#daemon_args[@]} prefix args under base ${TPUF_REMOTE_BASE}" >&2
+  env \
+    TPUF_FOYER_SSD_DIR="${OUT_DIR}/daemon-foyer" \
+    "${TPUF_DAEMON_BIN}" \
+      "${daemon_args[@]}" \
+      >"${OUT_DIR}/daemon.log" 2>&1 &
+  DAEMON_PID="$!"
+  sleep 1
+  if ! kill -0 "${DAEMON_PID}" >/dev/null 2>&1; then
+    echo "error: tp-puffer-shm-daemon exited early; see ${OUT_DIR}/daemon.log" >&2
+    exit 1
+  fi
+else
+  unset TPUF_KVBM_REMOTE_PREFIX
+fi
 
 python3 - "${OUT_DIR}/prompts" "${N}" <<'PY'
 import pathlib
@@ -88,9 +141,15 @@ run_one() {
   local stderr_file="${OUT_DIR}/${phase}/p${i}.stderr"
 
   echo "[${phase}] p${i} -> ${stdout_file}" >&2
+  local run_env=(
+    TPUF_FOYER_SSD_DIR="${OUT_DIR}/foyer-${phase}-${i}"
+    TPUF_BENCH_SKIP_STASH="${skip_stash}"
+  )
+  if [[ "${TPUF_MODE}" == "M1" ]]; then
+    run_env+=(TPUF_KVBM_REMOTE_PREFIX="${TPUF_REMOTE_BASE}-${phase}-${i}")
+  fi
   env \
-    TPUF_FOYER_SSD_DIR="${OUT_DIR}/foyer-${phase}-${i}" \
-    TPUF_BENCH_SKIP_STASH="${skip_stash}" \
+    "${run_env[@]}" \
     "${LLAMA_BIN}" \
       -m "${MODEL}" \
       -f "${prompt_file}" \
@@ -109,7 +168,7 @@ for i in $(seq 1 "${N}"); do
   run_one warm "${i}" 1
 done
 
-python3 - "${OUT_DIR}" "${N}" <<'PY'
+python3 - "${OUT_DIR}" "${N}" "${TPUF_MODE}" "${DEVICE_LABEL}" <<'PY'
 import json
 import math
 import pathlib
@@ -117,6 +176,8 @@ import sys
 
 out = pathlib.Path(sys.argv[1])
 n = int(sys.argv[2])
+mode = sys.argv[3]
+device_label = sys.argv[4]
 
 def nearest_rank(values, pct):
     values = sorted(values)
@@ -162,7 +223,7 @@ summary = {
     "run_dir": str(out),
     "engine": "llama.cpp",
     "direction": "B",
-    "mode": "M0 CPU-only",
+    "mode": f"{mode} {device_label}",
     "n": n,
     "tokens_min": min(tokens) if tokens else None,
     "tokens_p50": nearest_rank(tokens, 50),
