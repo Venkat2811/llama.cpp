@@ -2,6 +2,12 @@
 # Reproduce the TensorPuffer Direction-B / M0 or M1 llama.cpp toy row.
 #
 # Set N_GPU_LAYERS=0 for CPU and N_GPU_LAYERS=999/all for GPU.
+#
+# M0 is embedded/in-process. Its headline warm metric is the local
+# stash -> load -> import path inside the cold process. The second
+# process with TPUF_BENCH_SKIP_STASH=1 is a restart/S3 visibility probe,
+# not the embedded M0 row. Set TPUF_M0_REPORT_CROSS_PROCESS=1 only when
+# you intentionally want that slower restart probe as the headline.
 
 set -euo pipefail
 
@@ -26,6 +32,7 @@ if [[ -z "${DEVICE_LABEL:-}" ]]; then
 fi
 RUN_ID="${RUN_ID:-rtx-llamacpp-b-${TPUF_MODE,,}-${DEVICE_LABEL,,}-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_DIR="${OUT_DIR:-/tmp/${RUN_ID}}"
+TPUF_M0_REPORT_CROSS_PROCESS="${TPUF_M0_REPORT_CROSS_PROCESS:-0}"
 
 LLAMA_BIN="${LLAMA_BIN:-${ROOT}/build-rtx-tpuf/bin/llama-tensorpuffer-bench}"
 MODEL="${MODEL:-${HOME}/.cache/huggingface/hub/models--bartowski--Llama-3.2-3B-Instruct-GGUF/snapshots/5ab33fa94d1d04e903623ae72c95d1696f09f9e8/Llama-3.2-3B-Instruct-Q4_K_M.gguf}"
@@ -45,7 +52,9 @@ export TPUF_KVBM_S3_PREFIX="${TPUF_KVBM_S3_PREFIX:-kv/cabi/${RUN_ID}}"
 export TPUF_FOYER_RAM_BYTES="${TPUF_FOYER_RAM_BYTES:-536870912}"
 export TPUF_FOYER_SSD_BYTES="${TPUF_FOYER_SSD_BYTES:-2147483648}"
 export TPUF_FOYER_BLOCK_SIZE_BYTES="${TPUF_FOYER_BLOCK_SIZE_BYTES:-1048576}"
-export TPUF_COMPRESS="${TPUF_COMPRESS:-zstd}"
+# llama.cpp's active libllama sequence state compresses poorly; zstd mostly
+# burns warm-path latency. Override explicitly for compression experiments.
+export TPUF_COMPRESS="${TPUF_COMPRESS:-none}"
 
 DAEMON_PID=""
 cleanup() {
@@ -145,8 +154,15 @@ run_one() {
   local stderr_file="${OUT_DIR}/${phase}/p${i}.stderr"
 
   echo "[${phase}] p${i} -> ${stdout_file}" >&2
+  local foyer_dir="${OUT_DIR}/foyer-${phase}-${i}"
+  if [[ "${TPUF_MODE}" == "M0" ]]; then
+    # Keep the restart probe on one Foyer directory. This still may fall
+    # through to S3 because M0 RAM entries do not survive process exit
+    # unless explicitly restored/evicted to disk.
+    foyer_dir="${OUT_DIR}/foyer-pair-${i}"
+  fi
   local run_env=(
-    TPUF_FOYER_SSD_DIR="${OUT_DIR}/foyer-${phase}-${i}"
+    TPUF_FOYER_SSD_DIR="${foyer_dir}"
     TPUF_BENCH_SKIP_STASH="${skip_stash}"
   )
   if [[ "${TPUF_MODE}" == "M1" ]]; then
@@ -184,7 +200,7 @@ else
   done
 fi
 
-python3 - "${OUT_DIR}" "${N}" "${TPUF_MODE}" "${DEVICE_LABEL}" <<'PY'
+python3 - "${OUT_DIR}" "${N}" "${TPUF_MODE}" "${DEVICE_LABEL}" "${TPUF_M0_REPORT_CROSS_PROCESS}" <<'PY'
 import json
 import math
 import pathlib
@@ -194,6 +210,7 @@ out = pathlib.Path(sys.argv[1])
 n = int(sys.argv[2])
 mode = sys.argv[3]
 device_label = sys.argv[4]
+m0_report_cross_process = sys.argv[5].lower() in {"1", "true", "yes", "on"}
 
 def nearest_rank(values, pct):
     values = sorted(values)
@@ -216,16 +233,29 @@ rows = []
 for i in range(1, n + 1):
     cold = read_json_line(out / "cold" / f"p{i}.stdout")
     warm = read_json_line(out / "warm" / f"p{i}.stdout")
+    if mode == "M0" and not m0_report_cross_process:
+        measured = cold
+        warm_kind = "m0_embedded_ram_hot"
+    else:
+        measured = warm
+        warm_kind = "cross_process_restart_probe" if mode == "M0" else "m1_sidecar_pair"
     row = {
         "i": i,
-        "tokens": int(warm["prefix_tokens"]),
+        "tokens": int(measured["prefix_tokens"]),
         "cold_prefill_ms": float(cold["prefill_us"]) / 1000.0,
-        "warm_load_ms": float(warm["load_us"]) / 1000.0,
-        "warm_import_ms": float(warm["import_us"]) / 1000.0,
-        "warm_total_ms": float(warm["warm_total_us"]) / 1000.0,
-        "state_mb": float(warm["loaded_bytes"]) / 1024.0 / 1024.0,
-        "continuation_decode_ok": bool(warm["continuation_decode_ok"]),
+        "warm_kind": warm_kind,
+        "warm_load_ms": float(measured["load_us"]) / 1000.0,
+        "warm_import_ms": float(measured["import_us"]) / 1000.0,
+        "warm_total_ms": float(measured["warm_total_us"]) / 1000.0,
+        "state_mb": float(measured["loaded_bytes"]) / 1024.0 / 1024.0,
+        "continuation_decode_ok": bool(measured["continuation_decode_ok"]),
     }
+    if mode == "M0":
+        restart_total_ms = float(warm["warm_total_us"]) / 1000.0
+        row["restart_probe_warm_load_ms"] = float(warm["load_us"]) / 1000.0
+        row["restart_probe_warm_import_ms"] = float(warm["import_us"]) / 1000.0
+        row["restart_probe_warm_total_ms"] = restart_total_ms
+        row["restart_probe_x_gain"] = row["cold_prefill_ms"] / restart_total_ms if restart_total_ms else None
     row["x_gain"] = row["cold_prefill_ms"] / row["warm_total_ms"] if row["warm_total_ms"] else None
     rows.append(row)
 
@@ -240,6 +270,12 @@ summary = {
     "engine": "llama.cpp",
     "direction": "B",
     "mode": f"{mode} {device_label}",
+    "warm_kind": rows[0]["warm_kind"] if rows else None,
+    "note": (
+        "M0 headline is embedded same-process RAM-hot. restart_probe_* fields are separate-process S3 visibility diagnostics."
+        if mode == "M0" and not m0_report_cross_process
+        else None
+    ),
     "n": n,
     "tokens_min": min(tokens) if tokens else None,
     "tokens_p50": nearest_rank(tokens, 50),
